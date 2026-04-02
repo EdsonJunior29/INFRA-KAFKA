@@ -1,0 +1,266 @@
+# ====================================================
+# Docker Compose - infra
+# Infraestrutura compartilhada entre todos os projetos
+# (notification-center, salon-api, clinic-api, etc.)
+#
+# Comando para subir tudo: docker compose up -d
+# Comando para parar tudo: docker compose down
+#
+# IMPORTANTE: sempre suba este arquivo ANTES de qualquer projeto
+# pois ele cria a rede "notification_network" que os outros projetos usam
+# ====================================================
+
+name: infra
+
+services:
+  # =====================================================
+  # KAFKA - broker de mensagens
+  # Responsável per receber, armazernar e distribuir mensagens entre
+  # producers (quem envia mensagens) e consumers (quem consome mensagens)
+  # magem de Kafka: apache/kafka:latest - usa KRaft (sem Zookeeper)
+  # =====================================================
+
+  kafka:
+    image: apache/kafka:latest
+    container_name: kafka
+
+    # hostname define o nome que os outros containers usam
+    # para se conectar ao kafka dentro da network(rede) do docker
+    # ex: KAFKA_BROKERS=kafka:9092
+    hostname: kafka
+    ports:
+      # Expondo a porta 9092 para fora do Docker,
+      # permite conectar ferrametas locais (ex: Kafka Tool, Kafka UI, kafka-ui) ao broker Kafka rodando dentro do Docker
+      # roda na porta localhost:9092
+      - "9092:9092"
+    environment:
+      # ID único do broker Kafka, necessário para o cluster Raft
+      # OBS: Em produção, cada broker deve ter um ID único (ex: 1, 2, 3) e o cluster Raft deve ser configurado com todos os brokers
+      KAFKA_NODE_ID: 1
+
+      # Kraft mode: este nó age como broker (recebe mensagens) e controller (gerencia o cluster Raft) ao mesmo tempo, ideal para desenvolvimento e testes locais.
+      # Elimina a necessidade do Zookeeper, simplificando a configuração e reduzindo o overhead para ambientes de desenvolvimento.
+      # OBS: o Zookeeper foi depreciado no Kafka 3.x, mas em produção é recomendado usar um cluster Kafka com múltiplos brokers e o modo Kraft desabilitado,
+      # para garantir alta disponibilidade e tolerância a falhas.
+      KAFKA_PROCESS_ROLES: broker,controller
+
+      # Define quem são os controller do cluster Raft, necessário para o modo Kraft.
+      # Formato: id@host:port, onde id é o ID do broker/controller, host é o hostname ou IP do container Kafka (ex: kafka)
+      # e port é a porta de comunicação entre os controllers (ex: 9093).
+      # aqui só temos 1 controller (nó 1 do cluster), então definimos 1@kafka:9093
+      # ERRO CORRIGIDO 1: porta estava "90" → correto é "9093"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+
+      # Listeners definem as interfaces e portas onde o Kafka escuta por conexões. No modo Kraft,
+      # é necessário definir listeners separados para o tráfego de broker (clientes) e controller (comunicação interna do cluster Raft).
+      # PLAINTEXT://:9092: listener para clientes (producers e consumers) se conectarem ao broker Kafka, escutando na porta 9092.
+      # CONTROLLER://:9093: listener para comunicação interna entre os controllers do cluster Raft, escutando na porta 9093.
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+
+      # Endereço que o Kafka anucia para os clientes se conectarem. No modo Kraft, deve ser o mesmo que o listener de broker (ex: PLAINTEXT://kafka:9092).
+      # Usa o hostname "kafka" - válido dentro da notification_network do Docker - e a porta 9092, que é onde o listener de broker está escutando.
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+
+      # Mapeia cada listener para seu protocolo de segurança correspondente.
+      # PLAINTEXT:PLAINTEXT: o listener PLAINTEXT usa o protocolo PLAINTEXT (sem criptografia, sem autenticação), adequado para desenvolvimento local.
+      # CONTROLLER:PLAINTEXT: o listener CONTROLLER também usa o protocolo PLAINTEXT (sem criptografia, sem autenticação),
+      # pois é usado apenas para comunicação interna entre os controllers do cluster Raft.
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+
+      # Define qual listener o Kafka usa para comunicação entre brokers no cluster Raft. No modo Kraft, deve ser o listener de broker (ex: PLAINTEXT).
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+
+      # Define qual listener é usado para comunicação entre brokers.
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      # false = tópico só são criados pelo init-kafka.sh, não são criados automaticamente quando um producer tenta enviar mensagens para um tópico inexistente.
+      # Importante para estudo: Com isso, tenho que criar os tópicos manualmente (ex: usando o script init-kafka.sh) ou via API do Kafka,
+      # garantindo controle total sobre a criação dos tópicos e evitando erros de configuração.
+      # OBS: Em produção, é recomendado manter essa configuração como false para evitar criação acidental de tópicos
+      # e garantir controle total sobre a estrutura do cluster Kafka.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+
+      # Messagem fica retida por 7 dias (168 horas), depois disso é automaticamente deletada pelo Kafka, mesmo que não tenha sido consumida por nenhum consumer.
+      # Diferente de filas tradicionais,o kafka mantém o histórico de mensagens.
+      # Permitindo reprocessamento de mensagens antigas, auditoria e análise de dados históricos, mesmo que os consumers estejam offline por um período.
+      KAFKA_LOG_RETENTION_HOURS: 168
+
+      # Necessário para ambiente de desenvolvimento com apenas 1 broker
+      # Em produção com múltiplos brokers, estes valores seriam maiores (ex: 3)
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
+    volumes:
+      # Persistência de dados do Kafka, garantindo que as mensagens sejam mantidas mesmo se o container for reiniciado ou destruído.
+      # ERRO CORRIGIDO 2: a imagem apache/kafka armazena dados em /var/lib/kafka/data (não /bitnami/kafka)
+      - kafka-data:/var/lib/kafka/data
+    networks:
+      # Conecta o container Kafka à rede "notification_network", permitindo que outros containers (ex: app, worker, kafka-ui)
+      # se comuniquem com ele usando o hostname "kafka" e a porta 9092.
+      - notification_network
+    healthcheck:
+      # Verifica se o Kafka está saudável tentando listar os tópicos disponíveis usando
+      # o script "kafka-topics.sh" e se conectando ao broker Kafka na porta 9092.
+      # Outros containers com "condition: service_healthy" só sobem depois que o Kafka passar nesse teste de saúde,
+      # garantindo que o Kafka esteja pronto para receber conexões antes de outros serviços tentarem se conectar a ele.
+      test:
+        [
+          "CMD",
+          "/opt/kafka/bin/kafka-topics.sh",
+          "--list",
+          "--bootstrap-server",
+          "localhost:9092",
+        ]
+      interval: 15s # Verifica a saúde do Kafka a cada 15 segundos
+      timeout: 30s # Se o teste de saúde demorar mais de 30 segundos, considera o Kafka como não saudável
+      retries: 5 # Se o teste de saúde falhar 5 vezes consecutivas, considera o Kafka como não saudável
+
+  # ============================================================
+  # INIT-KAFKA — cria os tópicos ao subir o ambiente
+  # Roda uma única vez e encerra (restart: "no")
+  # Só executa depois que o kafka estiver healthy
+  # ============================================================
+  init-kafka:
+    image: apache/kafka:latest
+    container_name: init-kafka
+    depends_on:
+      kafka:
+        # Aguarda o Kafka ficar saudável antes de rodar o script de criação dos tópicos,
+        # garantindo que o Kafka esteja pronto para receber conexões e criar os tópicos corretamente.
+        condition: service_healthy
+    # O script "init-kafka.sh" é montado no container e executado como entrypoint, criando os tópicos necessários no Kafka.
+    entrypoint: ["/bin/bash", "/init-kafka.sh"]
+    volumes:
+      # O script "init-kafka.sh" contém os comandos para criar os tópicos necessários no Kafka usando a CLI do Kafka.
+      - ./docker/kafka/init-kafka.sh:/init-kafka.sh
+    networks:
+      - notification_network
+
+    # O container "init-kafka" é configurado para não reiniciar automaticamente, pois ele deve rodar apenas uma vez para criar os tópicos e depois encerrar.
+    restart: "no"
+
+  # ============================================================
+  # KAFKA UI — interface visual para o Kafka
+  # Acesse em: http://localhost:8080
+  # Permite visualizar tópicos, mensagens, consumers e partitions
+  # ============================================================
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    ports:
+      - "8081:8080"
+    environment:
+      # Nome do cluster Kafka, usado para identificar o cluster na interface do Kafka UI.
+      - KAFKA_CLUSTERS_0_NAME=local
+
+      # Endereço de bootstrap do cluster Kafka, usado pelo Kafka UI para se conectar ao broker Kafka e obter informações sobre tópicos, mensagens, consumers e partitions.
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka:9092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - notification_network
+
+  # ============================================================
+  # POSTGRESQL — banco de dados relacional
+  # Armazena as notificações e seus status
+  # Imagem alpine = versão menor e mais leve
+  # Acesse via pgAdmin em: http://localhost:5050
+  # ============================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    ports:
+      # Expõe a porta para conectar com ferramentas externas
+      # ex: TablePlus, DBeaver em localhost:5432
+      - "5432:5432"
+    environment:
+      # Lê os valores do arquivo .env na raiz do projeto
+      # Nunca coloque senhas diretamente aqui — use o .env para manter as credenciais seguras e fora do controle de versão.
+      - POSTGRES_USER=${DB_USERNAME}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_DB=${DB_DATABASE}
+    volumes:
+      # Persistência de dados do PostgreSQL, garantindo que os dados sejam mantidos mesmo se o container for reiniciado ou destruído.
+      - postgres_data:/var/lib/postgresql/data
+      # O arquivo "init.sql" contém os comandos SQL para criar as tabelas e estruturas necessárias no banco de dados PostgreSQL.
+      # Este arquivo é montado no diretório "/docker-entrypoint-initdb.d/" dentro do container, que é o local onde o PostgreSQL
+      # procura por scripts de inicialização para executar automaticamente quando o container é iniciado pela primeira vez.
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - notification_network
+    healthcheck:
+      # Verifica se o PostgreSQL está saudável usando o comando "pg_isready", que verifica se o servidor PostgreSQL está pronto para aceitar conexões.
+      # O comando é executado dentro do container PostgreSQL, usando o usuário definido na variável de ambiente POSTGRES_USER para autenticação.
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME}"]
+      # Verifica a saúde do PostgreSQL a cada 10 segundos, considerando-o não saudável se o teste demorar mais de 30 segundos ou falhar 5 vezes consecutivas.
+      interval: 10s
+      timeout: 30s
+      retries: 5
+
+  # ============================================================
+  # REDIS — cache e controle de rate limit
+  # Usado para cache de configurações de tenant e rate limiting
+  # ============================================================
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    ports:
+      # ERRO CORRIGIDO 3: porta 6379 já estava em uso no WSL
+      # trocado para 6380 no host para evitar conflito
+      - "6380:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - notification_network
+    healthcheck:
+      # Verifica se o Redis está saudável usando o comando "redis-cli ping", que envia um comando PING para o servidor Redis e espera uma resposta PONG.
+      # O comando é executado dentro do container Redis, usando a CLI do Redis para se conectar ao servidor Redis e verificar se ele está respondendo corretamente.
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 30s
+      retries: 5
+
+  # ============================================================
+  # PGADMIN — interface visual para o PostgreSQL
+  # Acesse em: http://localhost:5050
+  # Use para visualizar tabelas, rodar queries e monitorar o banco
+  # ============================================================
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: pgadmin
+    ports:
+      - "5050:80"
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=${PGADMIN_EMAIL}
+      - PGADMIN_DEFAULT_PASSWORD=${PGADMIN_PASSWORD}
+    networks:
+      - notification_network
+
+# ============================================================
+# VOLUMES — armazenamento persistente
+# Dados sobrevivem mesmo quando os containers são reiniciados
+# Para apagar tudo: docker compose down -v
+# ============================================================
+volumes:
+  kafka-data: # Persistência de dados do Kafka, garantindo que as mensagens sejam mantidas mesmo se o container for reiniciado ou destruído.
+  postgres_data: # Persistência de dados do PostgreSQL, garantindo que os dados sejam mantidos mesmo se o container for reiniciado ou destruído.
+  redis_data: # Persistência de dados do Redis, garantindo que os dados sejam mantidos mesmo se o container for reiniciado ou destruído.
+
+# ============================================================
+# NETWORKS — rede interna do projeto
+# Todos os containers nesta rede se comunicam pelo nome do serviço
+# ex: app conecta em "kafka:9092" e "postgres:5432"
+# O mundo externo só acessa o que está exposto nas "ports"
+# ============================================================
+networks:
+  notification_network:
+    # Tipo de rede "bridge" é a configuração padrão do Docker, onde os containers se comunicam entre
+    # si usando endereços IP internos e nomes de serviço como hostnames.
+    driver: bridge
+    # name fixo — outros projetos futuros (salon-api, clinic-api)
+    # podem se conectar a esta mesma rede usando "external: true" e "name: notification_network",
+    # permitindo comunicação entre containers de projetos diferentes
+    # (ex: app do notification-center se conectando ao Kafka ou PostgreSQL de outro projeto) sem precisar criar redes separadas para cada projeto.
+    name: notification_network
