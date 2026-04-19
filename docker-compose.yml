@@ -244,16 +244,19 @@ services:
   # ============================================================
   # KONG MANAGER — interface visual do Kong
   # Acesse em: http://localhost:8445
-  # Permite gerenciar services, routes, plugins e consumers
-  # visualmente sem precisar usar a Admin API diretamente
   # ============================================================
   kong-manager:
-    image: kong/kong-manager-oss:3.6
+    image: pantsel/konga:latest
     container_name: kong-manager
     ports:
-      - "8445:8080"
+      - "8445:1337"
     environment:
-      KONG_ADMIN_API_URL: http://kong:8001
+      NODE_ENV: development
+      DB_ADAPTER: postgres
+      DB_HOST: kong-db
+      DB_USER: kong
+      DB_PASSWORD: kong
+      DB_DATABASE: kong
     depends_on:
       kong:
         condition: service_healthy
@@ -283,7 +286,7 @@ services:
 
   # ============================================================
   # KEYCLOAK — autenticação e autorização centralizada (SSO)
-  # Acesse em: http://localhost:8080
+  # Acesse em: http://localhost:8180
   #
   # O Keycloak centraliza o login de todos os microsserviços.
   # Cada serviço valida o JWT token contra o Keycloak em vez
@@ -303,7 +306,7 @@ services:
     # Em produção usar: start --optimized com configurações de SSL
     command: start-dev
     ports:
-      - "8080:8080"
+      - "8180:8080"
     environment:
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
