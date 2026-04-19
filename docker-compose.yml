@@ -3,8 +3,17 @@
 # Infraestrutura compartilhada entre todos os projetos
 # (notification-center, salon-api, clinic-api, etc.)
 #
-# Comando para subir tudo: docker compose up -d
-# Comando para parar tudo: docker compose down
+# PERFIS DISPONÍVEIS:
+# ├── core    → Kafka, PostgreSQL, Redis, pgAdmin, Kafka UI (~1.5GB RAM)
+# ├── gateway → Kong + Kong Manager (~512MB RAM)
+# ├── auth    → Keycloak (~768MB RAM)
+# └── search  → Elasticsearch + Debezium (~1GB RAM)
+#
+# Como usar:
+# Só o essencial:     docker compose --profile core up -d
+# Core + Gateway:     docker compose --profile core --profile gateway up -d
+# Core + Auth:        docker compose --profile core --profile auth up -d
+# Tudo:               docker compose --profile core --profile gateway --profile auth --profile search up -d
 #
 # IMPORTANTE: sempre suba este arquivo ANTES de qualquer projeto
 # pois ele cria a rede "notification_network" que os outros projetos usam
@@ -15,15 +24,13 @@ name: infra
 services:
   # =====================================================
   # KAFKA - broker de mensagens
-  # Responsável por receber, armazenar e distribuir mensagens entre
-  # producers (quem envia mensagens) e consumers (quem consome mensagens)
-  # Imagem de Kafka: apache/kafka:latest - usa KRaft (sem Zookeeper)
+  # Profile: core
   # =====================================================
-
   kafka:
     image: apache/kafka:latest
     container_name: kafka
     hostname: kafka
+    profiles: ["core"]
     ports:
       - "9092:9092"
     environment:
@@ -59,12 +66,12 @@ services:
 
   # ============================================================
   # INIT-KAFKA — cria os tópicos ao subir o ambiente
-  # Roda uma única vez e encerra (restart: "no")
-  # Só executa depois que o kafka estiver healthy
+  # Profile: core
   # ============================================================
   init-kafka:
     image: apache/kafka:latest
     container_name: init-kafka
+    profiles: ["core"]
     depends_on:
       kafka:
         condition: service_healthy
@@ -77,12 +84,13 @@ services:
 
   # ============================================================
   # KAFKA UI — interface visual para o Kafka
+  # Profile: core
   # Acesse em: http://localhost:8081
-  # Permite visualizar tópicos, mensagens, consumers e partitions
   # ============================================================
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
     container_name: kafka-ui
+    profiles: ["core"]
     ports:
       - "8081:8080"
     environment:
@@ -95,13 +103,14 @@ services:
       - notification_network
 
   # ============================================================
-  # POSTGRESQL — banco de dados relacional principal
-  # Usado pelos projetos: notification-center, salon-api, etc.
+  # POSTGRESQL — banco de dados principal dos projetos
+  # Profile: core
   # Acesse via pgAdmin em: http://localhost:5050
   # ============================================================
   postgres:
     image: postgres:16-alpine
     container_name: postgres
+    profiles: ["core"]
     ports:
       - "5432:5432"
     environment:
@@ -120,12 +129,31 @@ services:
       retries: 5
 
   # ============================================================
+  # PGADMIN — interface visual para o PostgreSQL
+  # Profile: core
+  # Acesse em: http://localhost:5050
+  # ============================================================
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: pgadmin
+    profiles: ["core"]
+    ports:
+      - "5050:80"
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=${PGADMIN_EMAIL}
+      - PGADMIN_DEFAULT_PASSWORD=${PGADMIN_PASSWORD}
+    networks:
+      - notification_network
+
+  # ============================================================
   # REDIS — cache e controle de rate limit
+  # Profile: core
   # Porta 6380 no host para evitar conflito com Redis local do WSL
   # ============================================================
   redis:
     image: redis:7-alpine
     container_name: redis
+    profiles: ["core"]
     ports:
       - "6380:6379"
     volumes:
@@ -139,28 +167,13 @@ services:
       retries: 5
 
   # ============================================================
-  # PGADMIN — interface visual para o PostgreSQL
-  # Acesse em: http://localhost:5050
-  # ============================================================
-  pgadmin:
-    image: dpage/pgadmin4:latest
-    container_name: pgadmin
-    ports:
-      - "5050:80"
-    environment:
-      - PGADMIN_DEFAULT_EMAIL=${PGADMIN_EMAIL}
-      - PGADMIN_DEFAULT_PASSWORD=${PGADMIN_PASSWORD}
-    networks:
-      - notification_network
-
-  # ============================================================
   # KONG DB — PostgreSQL dedicado para o Kong
-  # O Kong precisa de um banco separado para armazenar
-  # suas configurações (services, routes, plugins, consumers)
+  # Profile: gateway
   # ============================================================
   kong-db:
     image: postgres:16-alpine
     container_name: kong-db
+    profiles: ["gateway"]
     environment:
       POSTGRES_USER: kong
       POSTGRES_PASSWORD: kong
@@ -177,12 +190,12 @@ services:
 
   # ============================================================
   # KONG MIGRATION — roda as migrations do Kong
-  # Cria as tabelas necessárias no kong-db antes de subir o Kong
-  # Roda uma única vez e encerra (restart: "no")
+  # Profile: gateway
   # ============================================================
   kong-migration:
     image: kong:3.6
     container_name: kong-migration
+    profiles: ["gateway"]
     command: kong migrations bootstrap
     environment:
       KONG_DATABASE: postgres
@@ -199,19 +212,15 @@ services:
 
   # ============================================================
   # KONG — API Gateway centralizado
-  # Ponto de entrada único para todos os microsserviços
+  # Profile: gateway
   #
   # Proxy:     http://localhost:80   → roteia para os serviços
   # Admin API: http://localhost:8444 → configura services e routes
-  # Manager:   http://localhost:8445 → interface visual
-  #
-  # Como configurar um serviço:
-  # POST http://localhost:8444/services → cria o serviço
-  # POST http://localhost:8444/routes   → cria a rota
   # ============================================================
   kong:
     image: kong:3.6
     container_name: kong
+    profiles: ["gateway"]
     environment:
       KONG_DATABASE: postgres
       KONG_PG_HOST: kong-db
@@ -225,9 +234,9 @@ services:
       KONG_ADMIN_LISTEN: 0.0.0.0:8001
       KONG_ADMIN_GUI_URL: http://localhost:8445
     ports:
-      - "80:8000" # proxy HTTP — ponto de entrada único
-      - "443:8443" # proxy HTTPS
-      - "8444:8001" # admin API — configura services, routes e plugins
+      - "80:8000"
+      - "443:8443"
+      - "8444:8001"
     depends_on:
       kong-db:
         condition: service_healthy
@@ -242,12 +251,14 @@ services:
       retries: 5
 
   # ============================================================
-  # KONG MANAGER — interface visual do Kong
+  # KONG MANAGER (Konga) — interface visual do Kong
+  # Profile: gateway
   # Acesse em: http://localhost:8445
   # ============================================================
   kong-manager:
     image: pantsel/konga:latest
     container_name: kong-manager
+    profiles: ["gateway"]
     ports:
       - "8445:1337"
     environment:
@@ -265,11 +276,12 @@ services:
 
   # ============================================================
   # KEYCLOAK DB — PostgreSQL dedicado para o Keycloak
-  # O Keycloak armazena usuários, realms, clients e tokens aqui
+  # Profile: auth
   # ============================================================
   keycloak-db:
     image: postgres:16-alpine
     container_name: keycloak-db
+    profiles: ["auth"]
     environment:
       POSTGRES_USER: keycloak
       POSTGRES_PASSWORD: keycloak
@@ -285,28 +297,17 @@ services:
       retries: 5
 
   # ============================================================
-  # KEYCLOAK — autenticação e autorização centralizada (SSO)
-  # Acesse em: http://localhost:8180
-  #
-  # O Keycloak centraliza o login de todos os microsserviços.
-  # Cada serviço valida o JWT token contra o Keycloak em vez
-  # de gerenciar sua própria autenticação.
-  #
-  # Conceitos importantes:
-  # - Realm: ambiente isolado (ex: salon-realm, clinic-realm)
-  # - Client: cada microsserviço é um client (salon-api, notification-center)
-  # - Roles: admin, collaborator, client — controlam o acesso
-  #
-  # Credenciais: definidas nas variáveis KEYCLOAK_ADMIN_USER e KEYCLOAK_ADMIN_PASSWORD
+  # KEYCLOAK — autenticação centralizada (SSO)
+  # Profile: auth
+  # Acesse em: http://localhost:8080
   # ============================================================
   keycloak:
     image: quay.io/keycloak/keycloak:24.0
     container_name: keycloak
-    # start-dev: modo de desenvolvimento — não usar em produção
-    # Em produção usar: start --optimized com configurações de SSL
+    profiles: ["auth"]
     command: start-dev
     ports:
-      - "8180:8080"
+      - "8080:8080"
     environment:
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
@@ -330,27 +331,19 @@ services:
       start_period: 60s
 
   # ============================================================
-  # ELASTICSEARCH — busca full-text e análise de dados
+  # ELASTICSEARCH — busca full-text
+  # Profile: search
   # Acesse em: http://localhost:9200
-  #
-  # Usado pelo Search Service para:
-  # - Busca de notificações por destinatário, tenant, canal
-  # - Busca full-text em mensagens
-  # - Análise de dados e métricas
-  #
-  # O Debezium sincroniza dados do PostgreSQL → Elasticsearch
-  # via Kafka automaticamente (sem código na aplicação)
   # ============================================================
   elasticsearch:
     image: elasticsearch:8.13.0
     container_name: elasticsearch
+    profiles: ["search"]
     ports:
       - "9200:9200"
     environment:
       discovery.type: single-node
       ES_JAVA_OPTS: "-Xms512m -Xmx512m"
-      # Desabilita segurança em desenvolvimento (sem SSL, sem autenticação)
-      # Em produção: xpack.security.enabled=true com usuário e senha
       xpack.security.enabled: "false"
     volumes:
       - elasticsearch_data:/usr/share/elasticsearch/data
@@ -365,37 +358,18 @@ services:
 
   # ============================================================
   # KAFKA CONNECT + DEBEZIUM — CDC (Change Data Capture)
-  # Porta: 8083 (REST API para gerenciar conectores)
-  #
-  # O Debezium monitora o WAL (Write-Ahead Log) do PostgreSQL
-  # e publica automaticamente no Kafka cada INSERT, UPDATE e DELETE.
-  # A aplicação não precisa saber que o Debezium existe.
-  #
-  # Fluxo:
-  # PostgreSQL WAL → Debezium → Kafka → Workers (Elasticsearch, Cache, Audit)
-  #
-  # Após subir, registre o conector via:
-  # POST http://localhost:8083/connectors
-  # {
-  #   "name": "notifications-connector",
-  #   "config": {
-  #     "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
-  #     "database.hostname": "postgres",
-  #     "database.dbname": "notifications_db",
-  #     "table.include.list": "public.notifications"
-  #   }
-  # }
+  # Profile: search
+  # Acesse em: http://localhost:8083
   # ============================================================
   kafka-connect:
     image: debezium/connect:2.6
     container_name: kafka-connect
+    profiles: ["search"]
     ports:
       - "8083:8083"
     environment:
       BOOTSTRAP_SERVERS: kafka:9092
       GROUP_ID: debezium-connect-group
-      # Tópicos internos do Kafka Connect para armazenar
-      # configurações, offsets e status dos conectores
       CONFIG_STORAGE_TOPIC: debezium.configs
       OFFSET_STORAGE_TOPIC: debezium.offsets
       STATUS_STORAGE_TOPIC: debezium.status
@@ -417,8 +391,6 @@ services:
 
 # ============================================================
 # VOLUMES — armazenamento persistente
-# Dados sobrevivem mesmo quando os containers são reiniciados
-# Para apagar tudo: docker compose down -v
 # ============================================================
 volumes:
   kafka-data:
@@ -430,9 +402,6 @@ volumes:
 
 # ============================================================
 # NETWORKS — rede interna compartilhada
-# Todos os containers desta rede se comunicam pelo nome do serviço
-# ex: app conecta em "kafka:9092" e "postgres:5432"
-# O mundo externo só acessa o que está exposto nas "ports"
 # ============================================================
 networks:
   notification_network:
